@@ -384,6 +384,34 @@
       .browser-warn.show {
         display: block;
       }
+
+      /* Processing indicator */
+      .processing-badge {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        font-size: 0.78rem;
+        color: #a78bfa;
+        font-weight: 600;
+        margin-left: 8px;
+      }
+
+      .processing-badge.show {
+        display: flex;
+      }
+
+      .spin {
+        width: 12px;
+        height: 12px;
+        border: 2px solid #334155;
+        border-top-color: #a78bfa;
+        border-radius: 50%;
+        animation: spin 0.7s linear infinite;
+      }
+
+      @keyframes spin {
+        to { transform: rotate(360deg); }
+      }
     </style>
   </head>
 
@@ -428,6 +456,11 @@
             ⏹ Stop
           </button>
           <button class="btn btn-clear" onclick="clearAll()">🗑 Clear</button>
+
+          <!-- Processing spinner shown between stop and result -->
+          <div class="processing-badge" id="processingBadge">
+            <div class="spin"></div> Processing…
+          </div>
         </div>
         <div class="error-box" id="errorBox"></div>
       </div>
@@ -469,81 +502,129 @@
 
     <script>
       // ── State ────────────────────────────────────────────────
-      let recognizer = null;
-      let isListening = false;
+      let recognizer      = null;
+      let isListening     = false;
+      let stoppedByUser   = false;   // ← tracks intentional stop
       let finalTranscript = "";
+      let interimBuffer   = "";      // ← live interim held during silence gaps
 
       // ── Boot ─────────────────────────────────────────────────
       window.addEventListener("DOMContentLoaded", () => {
-        const SR =
-          window.SpeechRecognition || window.webkitSpeechRecognition;
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SR) {
           document.getElementById("browserWarn").classList.add("show");
           document.getElementById("startBtn").disabled = true;
         }
       });
 
-      // ── Init recognizer ──────────────────────────────────────
+      // ── Build recognizer ─────────────────────────────────────
       function buildRecognizer() {
-        const SR =
-          window.SpeechRecognition || window.webkitSpeechRecognition;
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SR) return null;
 
         const r = new SR();
-        r.continuous = false;
-        r.interimResults = true;
-        r.lang = document.getElementById("langSelect").value;
 
+        /*
+         * continuous = true  → keeps listening across silence gaps
+         * interimResults = true → shows live text while you speak
+         * The result is only committed to finalTranscript when a chunk
+         * is marked isFinal.  Everything is shown in the transcript box
+         * in real-time; when Stop is clicked the committed text is saved.
+         */
+        r.continuous      = true;
+        r.interimResults  = true;
+        r.lang            = document.getElementById("langSelect").value;
+
+        // ── onstart ──────────────────────────────────────────
         r.onstart = () => {
-          isListening = true;
-          setStatus("listening", "Listening…");
+          isListening   = true;
+          stoppedByUser = false;
+          setStatus("listening", "Listening… speak now");
           setWave(true);
           document.getElementById("startBtn").disabled = true;
-          document.getElementById("stopBtn").disabled = false;
+          document.getElementById("stopBtn").disabled  = false;
           hideError();
         };
 
+        // ── onresult ─────────────────────────────────────────
+        r.onresult = (event) => {
+          let interim = "";
+
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const chunk = event.results[i];
+            if (chunk.isFinal) {
+              // Commit this chunk permanently
+              finalTranscript += chunk[0].transcript;
+            } else {
+              // Accumulate live interim text
+              interim += chunk[0].transcript;
+            }
+          }
+
+          interimBuffer = interim;
+
+          // Always show committed + live interim so the user can
+          // see words appearing as they speak
+          document.getElementById("finalText").textContent   = finalTranscript;
+          document.getElementById("interimText").textContent = interimBuffer;
+          updatePlaceholder();
+        };
+
+        // ── onend ────────────────────────────────────────────
         r.onend = () => {
           isListening = false;
-          setStatus("idle", "Done — Click Start to record again");
+
+          if (!stoppedByUser) {
+            /*
+             * Browser auto-ended (e.g. silence timeout) but the user has
+             * NOT clicked Stop → restart seamlessly so recording continues.
+             */
+            if (document.getElementById("stopBtn").disabled === false) {
+              try { recognizer.start(); } catch (_) {}
+              return;   // keep UI in "listening" state
+            }
+          }
+
+          // ── User clicked Stop: finalise ───────────────────
+          // Absorb any remaining interim text that wasn't marked final
+          if (interimBuffer.trim()) {
+            finalTranscript += interimBuffer.trim() + " ";
+            interimBuffer = "";
+          }
+
+          document.getElementById("interimText").textContent = "";
+          document.getElementById("finalText").textContent   = finalTranscript;
+          updatePlaceholder();
+
           setWave(false);
+          hideBadge();
+          setStatus("idle", "Done — Click Start to record again");
           document.getElementById("startBtn").disabled = false;
-          document.getElementById("stopBtn").disabled = true;
+          document.getElementById("stopBtn").disabled  = true;
 
           const trimmed = finalTranscript.trim();
           if (trimmed) {
             sendToServer(trimmed);
             pushHistory(trimmed);
-            finalTranscript = "";
+            // Keep text visible in the transcript box — do NOT reset
+            // finalTranscript here so the user can still copy it.
+            // It will be cleared only if clearAll() is called.
           }
         };
 
-        r.onresult = (event) => {
-          let interim = "";
-          let added = "";
-
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            const res = event.results[i];
-            if (res.isFinal) {
-              added += res[0].transcript;
-            } else {
-              interim += res[0].transcript;
-            }
-          }
-
-          finalTranscript += added;
-          document.getElementById("finalText").textContent = finalTranscript;
-          document.getElementById("interimText").textContent = interim;
-          updatePlaceholder();
-        };
-
+        // ── onerror ──────────────────────────────────────────
         r.onerror = (event) => {
+          // "no-speech" is normal during quiet moments — ignore it when
+          // we are still in continuous mode and user hasn't stopped yet
+          if (event.error === "no-speech" && !stoppedByUser) return;
+
           isListening = false;
           setStatus("error", "Error: " + event.error);
           setWave(false);
+          hideBadge();
           showError("Speech error: " + event.error);
           document.getElementById("startBtn").disabled = false;
-          document.getElementById("stopBtn").disabled = true;
+          document.getElementById("stopBtn").disabled  = true;
         };
 
         return r;
@@ -551,6 +632,13 @@
 
       // ── Controls ─────────────────────────────────────────────
       function startListening() {
+        // Reset accumulated transcript for a fresh session
+        finalTranscript = "";
+        interimBuffer   = "";
+        document.getElementById("finalText").textContent   = "";
+        document.getElementById("interimText").textContent = "";
+        updatePlaceholder();
+
         recognizer = buildRecognizer();
         if (!recognizer) {
           showError("Speech Recognition not supported. Use Chrome or Edge.");
@@ -565,23 +653,28 @@
 
       function stopListening() {
         if (recognizer && isListening) {
+          stoppedByUser = true;          // ← mark as intentional
+          setStatus("idle", "Processing your speech…");
+          showBadge();                   // show spinner briefly
           recognizer.stop();
         }
       }
 
       function clearAll() {
         finalTranscript = "";
-        document.getElementById("finalText").textContent = "";
+        interimBuffer   = "";
+        document.getElementById("finalText").textContent   = "";
         document.getElementById("interimText").textContent = "";
-        document.getElementById("historyList").innerHTML =
+        document.getElementById("historyList").innerHTML   =
           '<div class="empty-msg">No transcriptions yet</div>';
         updatePlaceholder();
         hideError();
+        hideBadge();
       }
 
       // ── UI helpers ───────────────────────────────────────────
       function setStatus(type, msg) {
-        document.getElementById("statusDot").className = "status-dot " + type;
+        document.getElementById("statusDot").className  = "status-dot " + type;
         document.getElementById("statusText").textContent = msg;
       }
 
@@ -596,9 +689,7 @@
         const has =
           document.getElementById("finalText").textContent ||
           document.getElementById("interimText").textContent;
-        document.getElementById("placeholder").style.display = has
-          ? "none"
-          : "block";
+        document.getElementById("placeholder").style.display = has ? "none" : "block";
       }
 
       function showError(msg) {
@@ -609,6 +700,14 @@
 
       function hideError() {
         document.getElementById("errorBox").classList.remove("show");
+      }
+
+      function showBadge() {
+        document.getElementById("processingBadge").classList.add("show");
+      }
+
+      function hideBadge() {
+        document.getElementById("processingBadge").classList.remove("show");
       }
 
       function copyText() {
@@ -628,18 +727,12 @@
 
         if (list.querySelector(".empty-msg")) list.innerHTML = "";
 
-        const div = document.createElement("div");
-        div.className = "h-item";
-        div.innerHTML =
-          '<span class="h-time">' +
-          time +
-          "</span>" +
-          '<span class="h-text">' +
-          escHtml(text) +
-          "</span>" +
-          '<span class="h-lang">' +
-          lang +
-          "</span>";
+        const div       = document.createElement("div");
+        div.className   = "h-item";
+        div.innerHTML   =
+          '<span class="h-time">'  + time          + "</span>" +
+          '<span class="h-text">'  + escHtml(text) + "</span>" +
+          '<span class="h-lang">'  + lang          + "</span>";
 
         list.insertBefore(div, list.firstChild);
       }
@@ -655,11 +748,11 @@
         const lang = document.getElementById("langSelect").value;
         try {
           const res = await fetch("/api/transcription", {
-            method: "POST",
+            method : "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
+            body   : JSON.stringify({
               transcript,
-              isFinal: true,
+              isFinal  : true,
               lang,
               timestamp: new Date().toISOString(),
             }),
